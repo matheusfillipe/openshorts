@@ -20,14 +20,11 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
-from ultralytics import YOLO
-import torch
 import os
 import math
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-import mediapipe as mp
 # import whisper (replaced by faster_whisper inside function)
 from google import genai
 from google.genai import types as genai_types
@@ -42,6 +39,7 @@ import llm_backend
 import llm_route
 import yt_account
 import twitch_signals
+import remote_detect
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
                             detail_plan, vision_targets,
@@ -105,16 +103,20 @@ OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by pre
 # Load the YOLO model once (Keep for backup or scene analysis if needed)
 # YOLO_MODEL_PATH lets deployments point at a pre-downloaded weights file so a
 # volume mounted over the workdir doesn't trigger a re-download at startup.
-model = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
-_DEFAULT_YOLO_MODEL = model
-_yolo_device_ready = False
-
-# --- MediaPipe Setup ---
-# Use standard Face Detection (BlazeFace) for speed. Each worker thread gets
+# With a detection server (remote_detect) we load neither detector.
+# MediaPipe: use standard Face Detection (BlazeFace) for speed. Each worker thread gets
 # its own lightweight FaceDetection instance via _mp_local so CLIP_WORKERS
 # run face detection in full parallel with zero lock contention.
-mp_face_detection = mp.solutions.face_detection
-face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+if remote_detect.enabled():
+    model = face_detection = mp_face_detection = None
+else:
+    from ultralytics import YOLO
+    import mediapipe as mp
+    model = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
+    mp_face_detection = mp.solutions.face_detection
+    face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+_DEFAULT_YOLO_MODEL = model
+_yolo_device_ready = False
 _DEFAULT_FACE_DETECTION = face_detection
 _mp_local = threading.local()
 
@@ -511,7 +513,12 @@ def detect_face_candidates(frame):
     MediaPipe's relative coords make the mapping exact).
     """
     height, width, _ = frame.shape
-    small, _scale = _detection_frame(frame)
+    small, scale = _detection_frame(frame)
+    if remote_detect.enabled():
+        return [{'box': [int(d['x'] * scale), int(d['y'] * scale),
+                         int(d['width'] * scale), int(d['height'] * scale)],
+                 'score': int(d['width'] * d['height'] * scale * scale)}
+                for d in remote_detect.faces(small)]
     rgb_frame = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
     if face_detection is _DEFAULT_FACE_DETECTION:
         results = _get_face_detector().process(rgb_frame)
@@ -580,6 +587,13 @@ def detect_person_yolo(frame):
     ORIGINAL frame coordinates (inference runs on a downscaled copy).
     """
     small, scale = _detection_frame(frame)
+    if remote_detect.enabled():
+        people = remote_detect.people(small)
+        if not people:
+            return None
+        biggest = max(people, key=lambda d: d['width'] * d['height'])
+        return [int(biggest['x'] * scale), int(biggest['y'] * scale),
+                int(biggest['width'] * scale), int(biggest['height'] * 0.4 * scale)]
     # Use the globally loaded model under its own lock so it never blocks MediaPipe.
     with _YOLO_LOCK:
         _ensure_yolo_device()

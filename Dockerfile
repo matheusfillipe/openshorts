@@ -20,7 +20,11 @@ RUN pip install --no-cache-dir pip==26.3
 # will ever use a GPU. CPU builds take the same versions from PyTorch's CPU
 # index first (keep the two pins in step with requirements.txt).
 ARG GPU=0
-RUN if [ "$GPU" != "1" ]; then \
+# LOCAL_MODELS=0 leaves out the in-process ML stack for deployments that send
+# ASR, detection and vision to a model server (TRANSCRIBE_BACKEND=openai,
+# DETECT_BASE_URL, VISION_BASE_URL, SCENE_ENGINE=pyscenedetect).
+ARG LOCAL_MODELS=1
+RUN if [ "$GPU" != "1" ] && [ "$LOCAL_MODELS" = "1" ]; then \
       pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
         torch==2.11.0 torchvision==0.26.0; \
     fi
@@ -42,6 +46,10 @@ RUN if [ "$GPU" != "1" ]; then \
 # version, from the lock) and fails unless the CUDA provider is compiled in.
 # get_available_providers() lists what the build has, no GPU needed at build time.
 RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements-cpu.lock; fi \
+ && if [ "$LOCAL_MODELS" != "1" ]; then \
+      grep -v -E '^(ultralytics|ultralytics-thop|transnetv2-pytorch|mediapipe|faster-whisper)==' "$LOCK" > requirements-remote.lock \
+      && LOCK=requirements-remote.lock; \
+    fi \
  && pip install --no-cache-dir --no-deps -r "$LOCK" \
  && if [ "$GPU" = "1" ]; then \
       pip install --no-cache-dir --no-deps --force-reinstall \
@@ -49,7 +57,9 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
       && python -c "import onnxruntime as o, sys; p = o.get_available_providers(); print('onnxruntime providers:', p); sys.exit('CUDAExecutionProvider' not in p)"; \
     fi \
  && pip check \
- && pip install --no-index --no-deps -q -r requirements.txt -r requirements-billing.txt
+ && if [ "$LOCAL_MODELS" = "1" ]; then \
+      pip install --no-index --no-deps -q -r requirements.txt -r requirements-billing.txt; \
+    fi
 
 # osrender (osrender/, Rust): renders a reframed clip in one pass on the GPU
 # (gpu_render.py). Only GPU builds compile it; the CPU image ships without it
