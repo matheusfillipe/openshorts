@@ -1955,6 +1955,10 @@ def _recover_jobs_from_disk():
                     clip['video_url'] = (
                         f"/videos/{job_id}/"
                         f"{_canonical_clip_file(job_path, base_name, i)}")
+            # A job killed mid-render leaves metadata for clips that were never written.
+            clips = [c for c in clips
+                     if os.path.isfile(os.path.join(job_path, c['video_url'].rsplit('/', 1)[-1]))]
+            gave_up = os.path.isfile(os.path.join(job_path, _GAVE_UP_FILE))
             owner = None
             owner_path = os.path.join(job_path, ".owner")
             if os.path.exists(owner_path):
@@ -1962,7 +1966,7 @@ def _recover_jobs_from_disk():
                     raw = f.read().strip()
                 owner = int(raw) if raw.isdigit() else (raw or None)
             jobs[job_id] = {
-                'status': 'completed',
+                'status': 'failed' if gave_up or not clips else 'completed',
                 'logs': _TimedLog(["♻️ Job recovered from disk after server restart."]),
                 'output_dir': job_path,
                 'user_id': owner,
@@ -1983,6 +1987,8 @@ def _recover_jobs_from_disk():
 # crashes the worker can't crashloop the service; only resumes of a run that
 # had started count (a queued video survives any number of deploys).
 _RESUME_FILE = ".resume.json"
+# Left by a job that ran out of resume attempts, so recovery reports it failed.
+_GAVE_UP_FILE = ".gave_up"
 MAX_RESUME_ATTEMPTS = 2
 
 # --- Deploy handover (two instances, one disk) -------------------------------
@@ -2477,10 +2483,24 @@ def _install_drain_signal_handler():
         print(f"⚠️ Drain-on-SIGTERM unavailable ({e}); jobs will resume on restart instead.")
 
 
+_SECRET_MARKERS = ("KEY", "SECRET", "TOKEN", "PASSWORD")
+
+
+def job_settings(env):
+    """The env this job set on top of the server's own: layouts, clip count and length, captions.
+
+    A resumed job rebuilds its env from os.environ, so without these it came back with the
+    server defaults (10 clips instead of the 2 asked for, the screencast layout dropped).
+    Secrets are left out; the resume path rebuilds them.
+    """
+    return {k: v for k, v in env.items()
+            if os.environ.get(k) != v and not any(m in k.upper() for m in _SECRET_MARKERS)}
+
+
 def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, watermark,
                            webhook_url=None, webhook_secret=None, base_url=None,
                            partial=None, source_cap_minutes=None, skip_statics=False,
-                           via_api_key=False, lane=None, submitted_at=None, topup=False):
+                           via_api_key=False, lane=None, submitted_at=None, topup=False, settings=None):
     try:
         path = os.path.join(OUTPUT_DIR, job_id, _RESUME_FILE)
         # Atomic like every manifest write: the other instance reads them.
@@ -2510,6 +2530,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
                 "lane": lane or _queue_mode.NORMAL,
                 "submitted_at": submitted_at,
                 "topup": bool(topup),
+                "settings": settings or {},
         })
     except Exception as e:
         print(f"⚠️ Could not write resume manifest for {job_id}: {e}")
@@ -2596,6 +2617,7 @@ def _resume_candidates(held: set, now: float):
             # Poison job: don't resume. Leaving its reservation out of the keep
             # set lets the orphan sweep refund it, and the user can retry by hand.
             print(f"🛑 Job {job_id} exceeded {MAX_RESUME_ATTEMPTS} resume attempts — giving up.")
+            open(os.path.join(OUTPUT_DIR, job_id, _GAVE_UP_FILE), "w").close()
             _clear_resume_manifest(job_id)
             if reservation_id:
                 keep_reservations.discard(str(reservation_id))  # let the sweep refund it
@@ -2647,6 +2669,7 @@ def _register_resumed(picked) -> int:
         # Rebuild env from scratch — the manifest holds no secrets. Managed
         # (cloud) jobs get the server key; self-host falls back to its env key.
         env = child_env()
+        env.update(m.get("settings") or {})
         try:
             from cloud import proxy_ledger as _pl
             if BILLING_ENABLED and _pl.budget_exceeded_sync():
@@ -6873,7 +6896,8 @@ async def process_endpoint(
                            source_cap_minutes=source_cap, skip_statics=skip_statics,
                            via_api_key=jobs[job_id]['via_api_key'],
                            lane=jobs[job_id]['lane'], submitted_at=jobs[job_id]['submitted_at'],
-                           topup=jobs[job_id]['topup'])
+                           topup=jobs[job_id]['topup'],
+                           settings=job_settings(jobs[job_id]['env']))
 
     _enqueue_job(job_id, priority)
     if _saturation_on():
