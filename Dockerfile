@@ -174,7 +174,8 @@ RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics \
 USER appuser
 
 # Pre-download YOLO model on build (now running as appuser)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
+ARG LOCAL_MODELS=1
+RUN if [ "$LOCAL_MODELS" = "1" ]; then python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"; fi
 
 # Expose FastAPI port
 EXPOSE 8000
