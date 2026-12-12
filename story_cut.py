@@ -334,7 +334,7 @@ def render(shots, source_for, out_path, work):
         parts.append(part)
     listing = os.path.join(work, "parts.txt")
     with open(listing, "w") as f:
-        f.writelines(f"file '{p}'\n" for p in parts)
+        f.writelines(f"file '{os.path.abspath(p)}'\n" for p in parts)
     _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listing,
           "-c:v", "copy", "-af",
           "acompressor=threshold=-24dB:ratio=3:attack=10:release=200,loudnorm=I=-16:TP=-1.5:LRA=11",
