@@ -42,6 +42,7 @@ import source_cache
 import yt_account
 import api_role as _api_role
 from jsonfile import write_json_atomic
+from security_utils import assert_public_url, UnsafeURLError
 import fdlimit
 
 load_dotenv()
@@ -6394,6 +6395,82 @@ def _take_pending_upload(upload_id, user_id):
     if not slot.get("complete") or not os.path.exists(slot["path"]):
         raise HTTPException(status_code=409, detail="Upload not received yet: PUT the video to upload_url first")
     return slot
+
+
+# Story cut (story_cut.py): one horizontal edit of N minutes, planned as a story,
+# from long footage. Self-host only, since the cloud edition meters every job and
+# this one is not metered. One runs at a time, as its own process.
+STORY_VIDEO = "story.mp4"
+_story_jobs: Dict[str, dict] = {}
+
+
+class StoryCutRequest(BaseModel):
+    url: Optional[str] = None
+    upload_id: Optional[str] = None
+    minutes: float = 5.0
+    brief: str = ""
+
+
+def _story_dir(job_id):
+    job_dir = os.path.join(OUTPUT_DIR, os.path.basename(job_id))
+    if BILLING_ENABLED or not os.path.isfile(os.path.join(job_dir, "story.log")):
+        raise HTTPException(status_code=404, detail="Story cut not found")
+    return job_dir
+
+
+@app.post("/api/story-cut")
+async def start_story_cut(req: StoryCutRequest):
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if any(j["proc"].poll() is None for j in _story_jobs.values()):
+        raise HTTPException(status_code=409, detail="A story cut is already running; try again when it ends")
+    if not 0.5 <= req.minutes <= 60 or len(req.brief) > 1000:
+        raise HTTPException(status_code=400, detail="minutes must be 0.5-60 and brief at most 1000 characters")
+    upload = None
+    if req.upload_id:
+        upload = _take_pending_upload(req.upload_id, None)
+        pending_uploads.pop(req.upload_id, None)
+        source = upload["path"]
+    elif req.url:
+        try:
+            source = await asyncio.get_event_loop().run_in_executor(None, assert_public_url, req.url)
+        except UnsafeURLError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    else:
+        raise HTTPException(status_code=400, detail="Give url or upload_id")
+    job_id = str(uuid.uuid4())
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    os.makedirs(job_dir)
+    with open(os.path.join(job_dir, "story.log"), "w") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "story_cut.py", source, os.path.join(job_dir, STORY_VIDEO),
+             "--minutes", str(req.minutes), "--brief", req.brief,
+             "--work", os.path.join(job_dir, "work")],
+            stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.abspath(__file__)))
+    _story_jobs[job_id] = {"proc": proc, "upload": upload and upload["path"]}
+    return {"job_id": job_id, "status": "processing"}
+
+
+@app.get("/api/story-cut/{job_id}")
+async def story_cut_status(job_id: str):
+    job_dir = _story_dir(job_id)
+    job = _story_jobs.get(job_id)
+    with open(os.path.join(job_dir, "story.log"), errors="replace") as f:
+        logs = f.read().splitlines()[-10:]
+    if job and job["proc"].poll() is None:
+        return {"job_id": job_id, "status": "processing", "logs": logs}
+    # The light copy, the full-quality windows and an uploaded source are only
+    # needed while the cut runs.
+    shutil.rmtree(os.path.join(job_dir, "work"), ignore_errors=True)
+    if job and job["upload"]:
+        _remove_if_present(job["upload"])
+    plan_path = os.path.join(job_dir, "story.plan.json")
+    if not os.path.isfile(plan_path):
+        return {"job_id": job_id, "status": "failed", "logs": logs}
+    with open(plan_path) as f:
+        plan = json.load(f)
+    return {"job_id": job_id, "status": "completed", "logs": logs,
+            "video_url": f"/videos/{job_id}/{STORY_VIDEO}", **plan}
 
 
 def layout_env(requested):

@@ -417,7 +417,46 @@ _ANNOTATIONS = {
     "publish_clip": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
     # Writes a report for the OpenShorts team; nothing of the user's changes.
     "send_feedback": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    "story_cut": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+    "get_story_cut": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
 }
+
+# The story cut is self-host only (app.start_story_cut), so the cloud edition does not list it.
+STORY_TOOLS = [
+    {
+        "name": "story_cut",
+        "title": "Cut long footage into a story",
+        "description": (
+            "Plan and render one horizontal video of about `minutes` from long footage "
+            "(a gameplay recording, a stream, a talk): a hook, a rising story, the climax "
+            "near the end and a short resolution, made mostly by cutting. Every cut lands "
+            "in a speech pause. Returns a job_id at once; the work takes from minutes to "
+            "an hour for a long source, so poll get_story_cut every few minutes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_url": {"type": "string",
+                               "description": "Public video URL (YouTube or a direct file). Omit when using upload_id."},
+                "upload_id": {"type": "string",
+                              "description": "Instead of source_url: the id from create_upload after the PUT."},
+                "minutes": {"type": "number", "description": "Target length in minutes (default 5)."},
+                "brief": {"type": "string",
+                          "description": "What the footage is, in a sentence or two, and anything the cut should keep."},
+            },
+        },
+    },
+    {
+        "name": "get_story_cut",
+        "title": "Get a story cut",
+        "description": ("Status of a story cut: 'processing', 'completed' or 'failed'. Once completed: "
+                        "the video URL, its length, the logline and every shot with its role and source times."),
+        "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}},
+                        "required": ["job_id"]},
+    },
+]
+if os.environ.get("BILLING_ENABLED", "").lower() not in ("1", "true", "yes"):
+    TOOLS.extend(STORY_TOOLS)
 for _tool in TOOLS:
     _tool["annotations"] = {"title": _tool["title"], **_ANNOTATIONS[_tool["name"]]}
 
@@ -645,6 +684,25 @@ async def _tool_recut_clip(client, args):
     return _with_download_url(resp.json()), False
 
 
+async def _tool_story_cut(client, args):
+    body = {"url": args.get("source_url"), "upload_id": args.get("upload_id"),
+            "minutes": args.get("minutes", 5), "brief": args.get("brief") or ""}
+    resp = await client.post("/api/story-cut", json=body)
+    if resp.status_code >= 400:
+        return _api_error(resp), True
+    return resp.json(), False
+
+
+async def _tool_get_story_cut(client, args):
+    resp = await client.get(f"/api/story-cut/{args['job_id']}")
+    if resp.status_code >= 400:
+        return _api_error(resp), True
+    data = resp.json()
+    if data.get("video_url"):
+        data["video_url"] = _clip_url(os.environ.get("PUBLIC_API_URL", "").rstrip("/"), data["video_url"])
+    return data, data.get("status") == "failed"
+
+
 async def _tool_publish_clip(client, args):
     body = {"job_id": args["job_id"], "clip_index": args["clip_index"],
             "platforms": args["platforms"]}
@@ -688,6 +746,8 @@ _TOOL_IMPLS = {
     "recut_clip": _tool_recut_clip,
     "publish_clip": _tool_publish_clip,
     "send_feedback": _tool_send_feedback,
+    "story_cut": _tool_story_cut,
+    "get_story_cut": _tool_get_story_cut,
 }
 
 
