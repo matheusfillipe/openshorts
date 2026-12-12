@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
@@ -44,6 +45,23 @@ MIN_SHOT = 1.5
 SILENCE_DB = -50.0
 END_HOLD = 2.0
 FPS = 30
+TRANSIENT = ("LLM server 429 ", "LLM server 500 ", "LLM server 502 ", "LLM server 503 ", "LLM server 504 ")
+
+
+def patient(call, *args, **kwargs):
+    """``call`` retried on rate limits and busy servers. A hosted model plan limits
+    requests per window, and a long source sends hundreds of them, so we wait it out."""
+    attempt = 0
+    while True:
+        try:
+            return call(*args, **kwargs)
+        except RuntimeError as e:
+            if attempt == 5 or not str(e).startswith(TRANSIENT):
+                raise
+            wait = min(120, 15 * 2 ** attempt)
+            attempt += 1
+            print(f"⚠️ [story] {str(e)[:60]}; retrying in {wait}s", flush=True)
+            time.sleep(wait)
 
 
 class FrameNote(BaseModel):
@@ -131,9 +149,9 @@ def describe_frames(frames, step, brief):
             with open(p, "rb") as f:
                 images.append(f.read())
         if llm_backend.vision_active():
-            notes = llm_backend.generate_vision_json(prompt, images, FrameNotes)
+            notes = patient(llm_backend.generate_vision_json, prompt, images, FrameNotes)
         else:
-            notes, _ = llm_backend.generate_json(prompt, FrameNotes, images=images)
+            notes, _ = patient(llm_backend.generate_json, prompt, FrameNotes, images=images)
         by_index = {n["index"]: n for n in notes["frames"]}
         return [by_index.get(i, {"caption": "", "on_screen_text": "", "unusable": False})
                 for i in range(len(batch))]
@@ -211,8 +229,8 @@ def plan_shots(rows, duration, target, brief):
     attempts = 0
     while True:
         attempts += 1
-        plan, _ = llm_backend.generate_json(
-            plan_prompt(rows, duration, target, brief, feedback), Plan, model=model)
+        plan, _ = patient(llm_backend.generate_json,
+                          plan_prompt(rows, duration, target, brief, feedback), Plan, model=model)
         total = sum(max(0.0, s["end"] - s["start"]) for s in plan["shots"])
         if abs(total - target) <= 0.12 * target or attempts == 3:
             return plan

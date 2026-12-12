@@ -6466,7 +6466,8 @@ async def story_cut_status(job_id: str):
         _remove_if_present(job["upload"])
     plan_path = os.path.join(job_dir, "story.plan.json")
     if not os.path.isfile(plan_path):
-        return {"job_id": job_id, "status": "failed", "logs": logs}
+        return {"job_id": job_id, "status": "failed", "logs": logs,
+                "exit_code": job and job["proc"].poll()}
     with open(plan_path) as f:
         plan = json.load(f)
     return {"job_id": job_id, "status": "completed", "logs": logs,
